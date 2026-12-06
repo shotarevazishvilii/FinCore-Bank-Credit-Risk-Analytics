@@ -29,7 +29,7 @@ The project simulates a real-world enterprise BI workflow: raw transactional and
                     └── 03_risk_analysis                                             ▲
                                                                                      │
                                                                     [risk_thresholds.xlsx]
-
+---
 Recommendations
 Enforce a hard DTI cap at 45%. Route any exception to senior credit approval. High-DTI loans are 12% of the book but produce about 39% of NPL.
 Decline or restructure the Poor-score + High-DTI combination. It has a 23.8% NPL rate. For Poor-score borrowers with acceptable DTI, use lower limits and risk-based pricing instead of a blanket approval.
