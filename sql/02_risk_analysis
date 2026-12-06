@@ -1,0 +1,237 @@
+/* ============================================================================
+   PROJECT: FinCore Bank — Credit Portfolio & NPL Risk Analytics
+   FILE:    02_risk_analysis.sql
+   DIALECT: PostgreSQL (Supabase)
+   DESC:    Core banking risk analytics covering PAR aging buckets, product 
+            risk audit, DTI/Credit Score sensitivity, vintage cohort analysis, 
+            and early-warning collections watchlist.
+============================================================================ */
+
+
+-- ============================================================================
+-- 1. PORTFOLIO HEALTH & PAR AGING BUCKETS
+-- Business Question: How is the total credit portfolio distributed across 
+--                    delinquency aging buckets as of the reporting snapshot?
+-- ============================================================================
+WITH loan_dpd AS (
+    SELECT 
+        l.loan_id,
+        l.loan_amount,
+        l.loan_status,
+        -- Calculate maximum Days Past Due (DPD) per loan as of 2026-11-30
+        COALESCE(
+            MAX(
+                CASE 
+                    WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE 
+                        THEN ('2026-11-30'::DATE - r.due_date)
+                    WHEN r.payment_date > r.due_date 
+                        THEN (r.payment_date - r.due_date)
+                    ELSE 0 
+                END
+            ), 0
+        ) AS max_dpd,
+        -- Calculate remaining unpaid principal/installment balance
+        SUM(r.due_amount - COALESCE(r.paid_amount, 0)) AS unpaid_balance
+    FROM loans l
+    LEFT JOIN repayments r ON l.loan_id = r.loan_id
+    GROUP BY l.loan_id, l.loan_amount, l.loan_status
+),
+bucketed_loans AS (
+    SELECT 
+        loan_id,
+        loan_amount,
+        unpaid_balance,
+        max_dpd,
+        CASE 
+            WHEN max_dpd = 0 THEN '1. Current (0 DPD)'
+            WHEN max_dpd BETWEEN 1 AND 30 THEN '2. PAR 1-30'
+            WHEN max_dpd BETWEEN 31 AND 60 THEN '3. PAR 31-60'
+            WHEN max_dpd BETWEEN 61 AND 90 THEN '4. PAR 61-90'
+            ELSE '5. NPL (90+ DPD)'
+        END AS risk_bucket
+    FROM loan_dpd
+)
+SELECT 
+    risk_bucket,
+    COUNT(loan_id) AS total_loans,
+    ROUND(SUM(loan_amount), 2) AS total_issued_volume,
+    ROUND(SUM(unpaid_balance), 2) AS unpaid_exposure,
+    ROUND(COUNT(loan_id) * 100.0 / SUM(COUNT(loan_id)) OVER (), 2) AS pct_of_loans,
+    ROUND(SUM(loan_amount) * 100.0 / SUM(SUM(loan_amount)) OVER (), 2) AS pct_of_portfolio_volume
+FROM bucketed_loans
+GROUP BY risk_bucket
+ORDER BY risk_bucket;
+
+
+-- ============================================================================
+-- 2. LOAN PRODUCT RISK AUDIT
+-- Business Question: Which loan products generate the highest NPL ratios and 
+--                    breach internal risk appetite thresholds?
+-- ============================================================================
+WITH loan_metrics AS (
+    SELECT 
+        l.loan_id,
+        p.product_id,
+        p.product_name,
+        l.loan_amount,
+        l.interest_rate,
+        COALESCE(MAX(
+            CASE 
+                WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE THEN ('2026-11-30'::DATE - r.due_date)
+                WHEN r.payment_date > r.due_date THEN (r.payment_date - r.due_date)
+                ELSE 0 
+            END
+        ), 0) AS max_dpd
+    FROM loans l
+    JOIN loan_products p ON l.product_id = p.product_id
+    LEFT JOIN repayments r ON l.loan_id = r.loan_id
+    GROUP BY l.loan_id, p.product_id, p.product_name, l.loan_amount, l.interest_rate
+)
+SELECT 
+    product_id,
+    product_name,
+    COUNT(loan_id) AS total_loans,
+    ROUND(AVG(interest_rate), 2) AS avg_interest_rate,
+    ROUND(SUM(loan_amount), 2) AS total_volume,
+    -- PAR 30+ (Portfolio at Risk > 30 days past due)
+    ROUND(SUM(CASE WHEN max_dpd > 30 THEN loan_amount ELSE 0 END) * 100.0 / SUM(loan_amount), 2) AS par_30_pct,
+    -- NPL (Non-Performing Loans > 90 days past due)
+    ROUND(SUM(CASE WHEN max_dpd > 90 THEN loan_amount ELSE 0 END) * 100.0 / SUM(loan_amount), 2) AS npl_pct,
+    ROUND(SUM(CASE WHEN max_dpd > 90 THEN loan_amount ELSE 0 END), 2) AS npl_amount_usd
+FROM loan_metrics
+GROUP BY product_id, product_name
+ORDER BY npl_pct DESC;
+
+
+-- ============================================================================
+-- 3. DTI (DEBT-TO-INCOME) & CREDIT SCORE DEFAULT SENSITIVITY
+-- Business Question: How sharply do delinquency and NPL rates escalate when 
+--                    borrower DTI exceeds 45% across credit score tiers?
+-- ============================================================================
+WITH customer_risk_profile AS (
+    SELECT 
+        l.loan_id,
+        l.loan_amount,
+        c.employment_type,
+        -- Calculate Debt-to-Income (DTI) ratio: monthly installment / monthly income
+        ROUND((l.monthly_installment / c.monthly_income) * 100, 1) AS dti_pct,
+        CASE 
+            WHEN (l.monthly_installment / c.monthly_income) < 0.30 THEN '1. Low DTI (<30%)'
+            WHEN (l.monthly_installment / c.monthly_income) BETWEEN 0.30 AND 0.45 THEN '2. Moderate DTI (30-45%)'
+            ELSE '3. High Risk DTI (>45%)'
+        END AS dti_segment,
+        CASE 
+            WHEN c.credit_score < 580 THEN 'Poor (<580)'
+            WHEN c.credit_score BETWEEN 580 AND 669 THEN 'Fair (580-669)'
+            ELSE 'Good/Excellent (670+)'
+        END AS score_tier,
+        COALESCE(MAX(
+            CASE 
+                WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE THEN ('2026-11-30'::DATE - r.due_date)
+                ELSE 0 
+            END
+        ), 0) AS current_dpd
+    FROM loans l
+    JOIN customers c ON l.customer_id = c.customer_id
+    LEFT JOIN repayments r ON l.loan_id = r.loan_id
+    GROUP BY l.loan_id, l.loan_amount, c.employment_type, l.monthly_installment, c.monthly_income, c.credit_score
+)
+SELECT 
+    dti_segment,
+    score_tier,
+    COUNT(loan_id) AS loan_count,
+    ROUND(AVG(dti_pct), 1) AS avg_dti_pct,
+    COUNT(*) FILTER (WHERE current_dpd > 30) AS delinquent_loans_30plus,
+    ROUND(COUNT(*) FILTER (WHERE current_dpd > 30) * 100.0 / COUNT(loan_id), 2) AS delinquency_rate_pct,
+    ROUND(COUNT(*) FILTER (WHERE current_dpd > 90) * 100.0 / COUNT(loan_id), 2) AS npl_rate_pct
+FROM customer_risk_profile
+GROUP BY dti_segment, score_tier
+ORDER BY dti_segment, score_tier;
+
+
+-- ============================================================================
+-- 4. VINTAGE COHORT ANALYSIS (BY ORIGINATION QUARTER)
+-- Business Question: Which origination quarters exhibit the highest default 
+--                    rates as loans season over time?
+-- ============================================================================
+WITH loan_cohorts AS (
+    SELECT 
+        l.loan_id,
+        l.loan_amount,
+        -- Extract origination quarter (e.g., 2025-Q4)
+        TO_CHAR(l.issue_date, 'YYYY-"Q"Q') AS vintage_quarter,
+        COALESCE(MAX(
+            CASE 
+                WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE THEN ('2026-11-30'::DATE - r.due_date)
+                ELSE 0 
+            END
+        ), 0) AS current_dpd
+    FROM loans l
+    LEFT JOIN repayments r ON l.loan_id = r.loan_id
+    GROUP BY l.loan_id, l.loan_amount, TO_CHAR(l.issue_date, 'YYYY-"Q"Q')
+)
+SELECT 
+    vintage_quarter,
+    COUNT(loan_id) AS loans_issued,
+    ROUND(SUM(loan_amount), 2) AS total_disbursed,
+    COUNT(*) FILTER (WHERE current_dpd > 90) AS npl_loan_count,
+    ROUND(SUM(CASE WHEN current_dpd > 90 THEN loan_amount ELSE 0 END) * 100.0 / SUM(loan_amount), 2) AS vintage_npl_pct
+FROM loan_cohorts
+GROUP BY vintage_quarter
+ORDER BY vintage_quarter;
+
+
+-- ============================================================================
+-- 5. EARLY WARNING SYSTEM (COLLECTIONS PRIORITY WATCHLIST)
+-- Business Question: Which active borrowers have consecutive late payments 
+--                    before rolling into the 90+ DPD NPL bucket?
+-- Technique: Window Function LAG()
+-- ============================================================================
+WITH payment_behavior AS (
+    SELECT 
+        r.loan_id,
+        r.installment_number,
+        r.due_date,
+        r.payment_date,
+        -- Current installment delay in days
+        CASE 
+            WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE THEN ('2026-11-30'::DATE - r.due_date)
+            WHEN r.payment_date > r.due_date THEN (r.payment_date - r.due_date)
+            ELSE 0 
+        END AS curr_delay,
+        -- Previous installment delay in days via LAG() window function
+        LAG(
+            CASE 
+                WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE THEN ('2026-11-30'::DATE - r.due_date)
+                WHEN r.payment_date > r.due_date THEN (r.payment_date - r.due_date)
+                ELSE 0 
+            END
+        ) OVER (PARTITION BY r.loan_id ORDER BY r.installment_number) AS prev_delay
+    FROM repayments r
+    WHERE r.due_date <= '2026-11-30'::DATE
+),
+latest_installments AS (
+    SELECT 
+        pb.*,
+        ROW_NUMBER() OVER (PARTITION BY pb.loan_id ORDER BY pb.installment_number DESC) AS rn
+    FROM payment_behavior pb
+)
+SELECT 
+    li.loan_id,
+    c.customer_id,
+    c.full_name,
+    c.region,
+    p.product_name,
+    l.monthly_installment,
+    li.prev_delay AS last_month_dpd,
+    li.curr_delay AS current_month_dpd
+FROM latest_installments li
+JOIN loans l ON li.loan_id = l.loan_id
+JOIN customers c ON l.customer_id = c.customer_id
+JOIN loan_products p ON l.product_id = p.product_id
+WHERE li.rn = 1
+  AND l.loan_status = 'Active'
+  AND li.curr_delay BETWEEN 15 AND 89  -- Pre-NPL delinquency window (15-89 DPD)
+  AND li.prev_delay > 5               -- Deteriorating trend (also late in prior cycle)
+ORDER BY li.curr_delay DESC
+LIMIT 25;
