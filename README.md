@@ -1,5 +1,3 @@
-# FinCore-Bank-Credit-Risk-Analytics
-End-to-end Credit Risk &amp; NPL Portfolio Analytics solution for FinCore Bank ($80.78M portfolio). Built with PostgreSQL (Supabase), Power BI (DAX), and Excel to track delinquency aging (PAR/NPL), vintage trends, expected credit loss (ECL) provisioning, and an early-warning collections watchlist.
 # FinCore Bank — Credit Portfolio & NPL Risk Analytics
 
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Supabase-336791?style=for-the-badge&logo=postgresql&logoColor=white)
@@ -31,3 +29,13 @@ The project simulates a real-world enterprise BI workflow: raw transactional and
                     └── 03_risk_analysis                                             ▲
                                                                                      │
                                                                     [risk_thresholds.xlsx]
+
+Recommendations
+Enforce a hard DTI cap at 45%. Route any exception to senior credit approval. High-DTI loans are 12% of the book but produce about 39% of NPL.
+Decline or restructure the Poor-score + High-DTI combination. It has a 23.8% NPL rate. For Poor-score borrowers with acceptable DTI, use lower limits and risk-based pricing instead of a blanket approval.
+Run a post-mortem on the Q4 2025 approvals. Identify which policy exceptions drove the volume surge, restore the previous criteria, and set a volume guardrail so a single quarter cannot expand by 77% without a risk review.
+Tighten Consumer and Small Business underwriting first. They carry about 61% of NPL and Consumer is close to its NPL limit. Options: lower maximum amounts and terms, higher pricing for weaker scores, and stricter income verification for Self-Employed and Unemployed applicants.
+Grow Mortgage selectively. It has the lowest NPL (1.28%), is secured, and has the lowest provisioning rate, so shifting mix toward it improves portfolio quality.
+Act on the watchlist within 30 days. Start collections outreach and offer payment plans before loans reach 60-90 DPD. The 55 flagged loans are the cheapest place to prevent new NPL.
+Monitor the 2026 vintages by months-on-book. Compare each new cohort against the 2024-2025 curves at the same age before concluding that credit quality has recovered.
+Keep provisioning aligned with real exposure. Current provisioning ($1.44M) covers about 53% of NPL amount. Re-base it on outstanding principal once that field is added to the model
