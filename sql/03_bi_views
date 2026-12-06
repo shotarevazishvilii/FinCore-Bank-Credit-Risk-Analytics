@@ -1,0 +1,133 @@
+/* ============================================================================
+   PROJECT: FinCore Bank — Credit Portfolio & NPL Risk Analytics
+   FILE:    03_bi_views.sql
+   DIALECT: PostgreSQL (Supabase)
+   DESC:    Analytical reporting views (semantic layer) engineered for direct 
+            Power BI DirectQuery/Import consumption and DAX modeling.
+============================================================================ */
+
+
+-- ============================================================================
+-- 1. MASTER ANALYTICAL LOAN VIEW (vw_loan_master_analytical)
+-- Objective: Denormalized analytical view joining loans, customer demographics,
+--            product metadata, and pre-calculated DPD/DTI risk attributes to 
+--            enable dynamic cross-filtering in Power BI.
+-- ============================================================================
+CREATE OR REPLACE VIEW vw_loan_master_analytical AS
+WITH loan_dpd_calc AS (
+    SELECT 
+        l.loan_id,
+        COALESCE(
+            MAX(
+                CASE 
+                    WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE 
+                        THEN ('2026-11-30'::DATE - r.due_date)
+                    WHEN r.payment_date > r.due_date 
+                        THEN (r.payment_date - r.due_date)
+                    ELSE 0 
+                END
+            ), 0
+        ) AS max_dpd,
+        SUM(r.due_amount - COALESCE(r.paid_amount, 0)) AS unpaid_exposure
+    FROM loans l
+    LEFT JOIN repayments r ON l.loan_id = r.loan_id
+    GROUP BY l.loan_id
+)
+SELECT 
+    l.loan_id,
+    l.customer_id,
+    c.full_name,
+    c.age,
+    c.region,
+    c.employment_type,
+    c.monthly_income,
+    c.credit_score,
+    CASE 
+        WHEN c.credit_score < 580 THEN 'Poor (<580)'
+        WHEN c.credit_score BETWEEN 580 AND 669 THEN 'Fair (580-669)'
+        ELSE 'Good/Excellent (670+)'
+    END AS score_tier,
+    p.product_id,
+    p.product_name,
+    l.loan_amount,
+    l.interest_rate,
+    l.term_months,
+    l.monthly_installment,
+    l.issue_date,
+    TO_CHAR(l.issue_date, 'YYYY-"Q"Q') AS vintage_quarter,
+    l.loan_status,
+    -- Debt-to-Income (DTI) ratio calculation and risk tiering
+    ROUND((l.monthly_installment / NULLIF(c.monthly_income, 0)) * 100, 2) AS dti_pct,
+    CASE 
+        WHEN (l.monthly_installment / NULLIF(c.monthly_income, 0)) < 0.30 THEN '1. Low DTI (<30%)'
+        WHEN (l.monthly_installment / NULLIF(c.monthly_income, 0)) BETWEEN 0.30 AND 0.45 THEN '2. Moderate DTI (30-45%)'
+        ELSE '3. High Risk DTI (>45%)'
+    END AS dti_segment,
+    -- Delinquency (DPD) and aging bucket classification
+    d.max_dpd,
+    ROUND(d.unpaid_exposure, 2) AS unpaid_exposure,
+    CASE 
+        WHEN d.max_dpd = 0 THEN '1. Current (0 DPD)'
+        WHEN d.max_dpd BETWEEN 1 AND 30 THEN '2. PAR 1-30'
+        WHEN d.max_dpd BETWEEN 31 AND 60 THEN '3. PAR 31-60'
+        WHEN d.max_dpd BETWEEN 61 AND 90 THEN '4. PAR 61-90'
+        ELSE '5. NPL (90+ DPD)'
+    END AS risk_bucket,
+    -- Binary flags to optimize DAX measure performance in Power BI
+    CASE WHEN d.max_dpd > 30 THEN 1 ELSE 0 END AS is_par30_flag,
+    CASE WHEN d.max_dpd > 90 THEN 1 ELSE 0 END AS is_npl_flag
+FROM loans l
+JOIN customers c ON l.customer_id = c.customer_id
+JOIN loan_products p ON l.product_id = p.product_id
+JOIN loan_dpd_calc d ON l.loan_id = d.loan_id;
+
+
+-- ============================================================================
+-- 2. EARLY WARNING WATCHLIST VIEW (vw_early_warning_watchlist)
+-- Objective: Operational collections watchlist identifying active borrowers
+--            with consecutive late payments (15-89 DPD) prior to 90+ DPD default.
+-- ============================================================================
+CREATE OR REPLACE VIEW vw_early_warning_watchlist AS
+WITH payment_behavior AS (
+    SELECT 
+        r.loan_id,
+        r.installment_number,
+        CASE 
+            WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE THEN ('2026-11-30'::DATE - r.due_date)
+            WHEN r.payment_date > r.due_date THEN (r.payment_date - r.due_date)
+            ELSE 0 
+        END AS curr_delay,
+        LAG(
+            CASE 
+                WHEN r.payment_date IS NULL AND r.due_date < '2026-11-30'::DATE THEN ('2026-11-30'::DATE - r.due_date)
+                WHEN r.payment_date > r.due_date THEN (r.payment_date - r.due_date)
+                ELSE 0 
+            END
+        ) OVER (PARTITION BY r.loan_id ORDER BY r.installment_number) AS prev_delay
+    FROM repayments r
+    WHERE r.due_date <= '2026-11-30'::DATE
+),
+latest_installments AS (
+    SELECT 
+        pb.*,
+        ROW_NUMBER() OVER (PARTITION BY pb.loan_id ORDER BY pb.installment_number DESC) AS rn
+    FROM payment_behavior pb
+)
+SELECT 
+    li.loan_id,
+    c.customer_id,
+    c.full_name,
+    c.region,
+    p.product_name,
+    l.loan_amount,
+    l.monthly_installment,
+    li.prev_delay AS last_month_dpd,
+    li.curr_delay AS current_month_dpd
+FROM latest_installments li
+JOIN loans l ON li.loan_id = l.loan_id
+JOIN customers c ON l.customer_id = c.customer_id
+JOIN loan_products p ON l.product_id = p.product_id
+WHERE li.rn = 1
+  AND l.loan_status = 'Active'
+  AND li.curr_delay BETWEEN 15 AND 89
+  AND li.prev_delay > 5;
